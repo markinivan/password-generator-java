@@ -15,7 +15,7 @@ env:
 jobs:
   security:
     name: Security (SAST, SCA, secrets)
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -55,7 +55,7 @@ jobs:
 
   test:
     name: Unit tests (Maven)
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -81,7 +81,7 @@ jobs:
   docker-e2e-push:
     name: Docker build, E2E, publish to GHCR
     needs: [ security, test ]
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -136,7 +136,7 @@ jobs:
     if: |
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -170,6 +170,7 @@ jobs:
             -i "${{ secrets.SERVER_HOST }}," \
             -u "${{ secrets.SERVER_USER }}" \
             --private-key ~/.ssh/deploy_key \
+            -e "ansible_port=${{ secrets.SERVER_PORT }}" \
             -e "ansible_ssh_common_args='-o StrictHostKeyChecking=no'" \
             $BECOME_OPTS \
             -e "registry=${REGISTRY}" \
