@@ -8,3 +8,5 @@ target/
 .github/
 README.md
 REPORT.md
+ansible/
+scripts/

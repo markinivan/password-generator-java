@@ -1,0 +1,85 @@
+---
+- name: Deploy password-generator container
+  hosts: all
+  become: true
+
+  vars:
+    container_name: password-generator
+    container_port: 8080
+    host_port: 8080
+
+  tasks:
+    - name: Ensure apt cache is up to date (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Ensure Docker is installed (Debian/Ubuntu)
+      apt:
+        name:
+          - docker.io
+          - python3-docker
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Ensure Docker is installed (RedHat)
+      package:
+        name: docker
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Ensure Docker daemon is running and enabled
+      systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Log in to GHCR
+      community.docker.docker_login:
+        registry: "{{ registry }}"
+        username: "{{ registry_user }}"
+        password: "{{ registry_token }}"
+        reauthorize: false
+      when:
+        - registry_token is defined
+        - registry_token | length > 0
+
+    - name: Pull image from registry
+      community.docker.docker_image:
+        name: "{{ registry }}/{{ image_name }}:{{ image_tag }}"
+        source: pull
+        force_source: false
+
+    - name: Run container
+      community.docker.docker_container:
+        name: "{{ container_name }}"
+        image: "{{ registry }}/{{ image_name }}:{{ image_tag }}"
+        state: started
+        restart_policy: always
+        ports:
+          - "{{ host_port }}:{{ container_port }}"
+        env:
+          PORT: "{{ container_port }}"
+
+    - name: Wait for /health to return 200
+      uri:
+        url: "http://localhost:{{ host_port }}/health"
+        status_code: 200
+      register: health
+      retries: 15
+      delay: 2
+      until: health.status == 200
+
+    - name: Verify /generate returns 16-character password
+      uri:
+        url: "http://localhost:{{ host_port }}/generate?len=16"
+        return_content: true
+      register: gen
+
+    - name: Assert generated password length
+      assert:
+        that:
+          - gen.content | trim | length == 16
+        fail_msg: "Expected 16-char password, got {{ gen.content | trim | length }}"
+        success_msg: "Post-deploy check passed: 16-char password returned"

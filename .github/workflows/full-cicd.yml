@@ -1,0 +1,180 @@
+name: Full CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/password-generator
+
+jobs:
+  security:
+    name: Security (SAST, SCA, secrets)
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: SAST - Semgrep
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src returntocorp/semgrep:latest \
+            semgrep --config=auto --sarif --output=semgrep.sarif . || true
+          test -f semgrep.sarif && echo "SAST report: semgrep.sarif"
+
+      - name: SCA - Trivy filesystem scan
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:latest \
+            fs --format table --output=trivy-fs.txt . || true
+          echo "SCA report: trivy-fs.txt"
+
+      - name: Secrets - Gitleaks
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src zricethezav/gitleaks:latest \
+            detect --source=. --report-format json \
+            --report-path=gitleaks.json --exit-code=0 || true
+          echo "Secrets report: gitleaks.json"
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            semgrep.sarif
+            trivy-fs.txt
+            gitleaks.json
+          if-no-files-found: ignore
+
+  test:
+    name: Unit tests (Maven)
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Maven is installed
+        run: |
+          if ! command -v mvn >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y maven
+          fi
+
+      - name: Run unit tests
+        run: mvn -B clean test
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+  docker-e2e-push:
+    name: Docker build, E2E, publish to GHCR
+    needs: [ security, test ]
+    runs-on: self-hosted
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute image tag
+        run: echo "IMAGE_TAG=sha-${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      - name: Build Docker image (multistage)
+        run: docker build -t "${IMAGE_NAME}:${IMAGE_TAG}" .
+
+      - name: E2E - verify container HTTP API
+        run: bash scripts/e2e.sh "${IMAGE_NAME}:${IMAGE_TAG}"
+
+      - name: Image scan - Trivy
+        if: always()
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image --severity HIGH,CRITICAL \
+            --format table --output=trivy-image.txt \
+            "${IMAGE_NAME}:${IMAGE_TAG}" || true
+
+      - name: Upload image scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-scan-report
+          path: trivy-image.txt
+          if-no-files-found: ignore
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push image
+        if: github.event_name != 'pull_request'
+        run: |
+          docker tag "${IMAGE_NAME}:${IMAGE_TAG}" "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          docker push "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          echo "Published: ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+  deploy:
+    name: Deploy via Ansible
+    needs: docker-e2e-push
+    if: |
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Ansible is installed
+        run: |
+          if ! command -v ansible-playbook >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ansible
+          fi
+
+      - name: Prepare SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Compute image tag
+        run: echo "IMAGE_TAG=sha-${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      - name: Deploy with Ansible
+        env:
+          ANSIBLE_HOST_KEY_CHECKING: "false"
+        run: |
+          BECOME_OPTS=""
+          if [ -n "${{ secrets.SERVER_BECOME_PASSWORD }}" ]; then
+            BECOME_OPTS="-e ansible_become_password=${{ secrets.SERVER_BECOME_PASSWORD }}"
+          fi
+
+          ansible-playbook \
+            -i "${{ secrets.SERVER_HOST }}," \
+            -u "${{ secrets.SERVER_USER }}" \
+            --private-key ~/.ssh/deploy_key \
+            -e "ansible_ssh_common_args='-o StrictHostKeyChecking=no'" \
+            $BECOME_OPTS \
+            -e "registry=${REGISTRY}" \
+            -e "image_name=${IMAGE_NAME}" \
+            -e "image_tag=${IMAGE_TAG}" \
+            -e "registry_user=${{ github.actor }}" \
+            -e "registry_token=${{ secrets.GITHUB_TOKEN }}" \
+            ansible/playbook.yml
