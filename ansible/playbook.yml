@@ -60,7 +60,7 @@
         ports:
           - "{{ host_port }}:{{ container_port }}"
         env:
-          PORT: "{{ container_port }}"
+          PORT: "{{ container_port | string }}"
 
     - name: Wait for /health to return 200
       uri:
