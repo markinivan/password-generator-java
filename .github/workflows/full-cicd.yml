@@ -138,6 +138,7 @@ jobs:
       (github.ref == 'refs/heads/main' ||
        github.ref == 'refs/heads/master' ||
        github.ref == 'refs/heads/feature/ansible')
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
