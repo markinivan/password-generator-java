@@ -2,7 +2,7 @@ name: Full CI/CD Pipeline
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "feature/ansible" ]
     tags: [ "v*" ]
   pull_request:
     branches: [ "main", "master" ]
@@ -135,8 +135,9 @@ jobs:
     needs: docker-e2e-push
     if: |
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
-    runs-on: ubuntu-latest
+      (github.ref == 'refs/heads/main' ||
+       github.ref == 'refs/heads/master' ||
+       github.ref == 'refs/heads/feature/ansible')
 
     steps:
       - name: Checkout repository
